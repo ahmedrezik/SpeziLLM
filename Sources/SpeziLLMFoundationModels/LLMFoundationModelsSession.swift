@@ -44,9 +44,8 @@ public final class LLMFoundationModelsSession: LLMSession, Sendable {
 #if canImport(FoundationModels)
     /// The underlying framework session, lazily created on first use.
     @MainActor private var languageModelSession: AnyObject?
-    /// Number of context entries already sent to the `LanguageModelSession`.
-    /// Used to replay only new messages on subsequent `generate()` calls.
-    @MainActor var sentContextCount: Int = 0
+    /// Tracks which part of the ``context`` the `LanguageModelSession` already holds.
+    @MainActor private var contextTracker = LLMFoundationModelsContextTracker()
 #endif
 
 
@@ -60,6 +59,11 @@ public final class LLMFoundationModelsSession: LLMSession, Sendable {
     /// Calling this before first user interaction reduces latency on the first prompt.
     public func setup() async throws {
         try await ensureSessionReady()
+#if canImport(FoundationModels)
+        if #available(iOS 26.0, macOS 26.0, visionOS 26.0, *) {
+            await MainActor.run { self.prepareLanguageModelSession() }
+        }
+#endif
     }
 
     public func cancel() {
@@ -75,51 +79,96 @@ public final class LLMFoundationModelsSession: LLMSession, Sendable {
 #if canImport(FoundationModels)
 @available(iOS 26.0, macOS 26.0, visionOS 26.0, *)
 extension LLMFoundationModelsSession {
-    /// Resolves (and lazily caches) the underlying `LanguageModelSession`.
+    /// Creates the underlying `LanguageModelSession` ahead of the first generation, if there is none yet.
     @MainActor
-    func resolvedLanguageModelSession() throws -> LanguageModelSession {
-        if let existing = languageModelSession as? LanguageModelSession {
-            return existing
+    private func prepareLanguageModelSession() {
+        guard languageModelSession == nil else {
+            return
         }
-
-        let model = SystemLanguageModel.default
-        switch model.availability {
-        case .available:
-            break
-        case .unavailable(let reason):
-            throw LLMFoundationModelsError.modelUnavailable(reason: String(describing: reason))
-        @unknown default:
-            throw LLMFoundationModelsError.modelUnavailable(reason: "Unknown availability state.")
-        }
-
-        let session: LanguageModelSession
-        if let instructions = schema.parameters.instructions {
-            session = LanguageModelSession(model: model, instructions: { instructions })
-        } else {
-            session = LanguageModelSession(model: model)
-        }
-        languageModelSession = session
-        sentContextCount = 0
-        return session
+        let (instructions, messages) = contextTracker.prepareSession(instructions: schema.parameters.instructions)
+        languageModelSession = makeLanguageModelSession(instructions: instructions, history: messages)
     }
 
-    /// Invalidates and recreates the underlying session.
+    /// Determines the next turn from the ``context``, and the `LanguageModelSession` to generate it with.
     ///
-    /// Called when the SpeziLLM context has been modified in a way that's
-    /// incompatible with the `LanguageModelSession`'s internal history
-    /// (e.g. messages were removed or edited).
+    /// The existing `LanguageModelSession` is continued as long as its history matches the ``context``.
+    /// Otherwise, e.g. if messages were edited or removed, a new one is created from the context's history.
+    ///
+    /// Every turn must be concluded via ``completeTurn(_:reply:)`` or ``abandonTurn()``.
+    ///
+    /// - Throws: ``LLMFoundationModelsError/missingPrompt`` if there is no unanswered user message.
     @MainActor
-    func resetLanguageModelSession() throws -> LanguageModelSession {
+    func beginTurn() throws -> (session: LanguageModelSession, turn: LLMFoundationModelsContextTracker.Turn) {
+        guard let turn = contextTracker.nextTurn(for: context, instructions: schema.parameters.instructions) else {
+            throw LLMFoundationModelsError.missingPrompt
+        }
+
+        if !turn.requiresNewSession, let existing = languageModelSession as? LanguageModelSession {
+            return (existing, turn)
+        }
+
+        let session = makeLanguageModelSession(instructions: turn.instructions, history: turn.history)
+        languageModelSession = session
+        return (session, turn)
+    }
+
+    /// Records that the `LanguageModelSession` now also holds the turn's prompt and its reply.
+    @MainActor
+    func completeTurn(_ turn: LLMFoundationModelsContextTracker.Turn, reply: String) {
+        contextTracker.complete(turn, reply: reply, in: context)
+    }
+
+    /// Discards the `LanguageModelSession` after a failed or cancelled turn, as it may still be responding or hold a partial turn.
+    @MainActor
+    func abandonTurn() {
         languageModelSession = nil
-        sentContextCount = 0
-        return try resolvedLanguageModelSession()
+        contextTracker.invalidate()
+    }
+
+    private func makeLanguageModelSession(
+        instructions: [String],
+        history: [LLMFoundationModelsContextTracker.Message]
+    ) -> LanguageModelSession {
+        LanguageModelSession(
+            model: .default,
+            transcript: Transcript(
+                instructions: instructions,
+                history: history,
+                options: schema.parameters.generationOptions
+            )
+        )
+    }
+}
+
+
+@available(iOS 26.0, macOS 26.0, visionOS 26.0, *)
+extension Transcript {
+    /// Creates a transcript from an existing conversation, without generating any of its replies.
+    init(instructions: [String], history: [LLMFoundationModelsContextTracker.Message], options: GenerationOptions) {
+        var entries: [Entry] = []
+        if !instructions.isEmpty {
+            entries.append(.instructions(.init(
+                segments: instructions.map { .text(.init(content: $0)) },
+                toolDefinitions: []
+            )))
+        }
+        entries += history.map { message in
+            let segments: [Segment] = [.text(.init(content: message.content))]
+            return switch message.role {
+            case .user:
+                .prompt(.init(segments: segments, options: options))
+            case .assistant:
+                .response(.init(assetIDs: [], segments: segments))
+            }
+        }
+        self.init(entries: entries)
     }
 }
 #endif
 
 
 extension LLMFoundationModelsSession {
-    /// Verifies that the framework is available on the current OS and prepares the underlying session.
+    /// Verifies that the framework is available on the current OS, and that the on-device model can be used.
     func ensureSessionReady() async throws {
 #if canImport(FoundationModels)
         guard #available(iOS 26.0, macOS 26.0, visionOS 26.0, *) else {
@@ -127,7 +176,7 @@ extension LLMFoundationModelsSession {
         }
         await MainActor.run { self.state = .loading }
         do {
-            _ = try await MainActor.run { try self.resolvedLanguageModelSession() }
+            try Self.checkModelAvailability()
             await MainActor.run { self.state = .ready }
         } catch {
             await MainActor.run {
@@ -143,4 +192,18 @@ extension LLMFoundationModelsSession {
         throw LLMFoundationModelsError.frameworkUnavailable
 #endif
     }
+
+#if canImport(FoundationModels)
+    @available(iOS 26.0, macOS 26.0, visionOS 26.0, *)
+    private static func checkModelAvailability() throws {
+        switch SystemLanguageModel.default.availability {
+        case .available:
+            break
+        case .unavailable(let reason):
+            throw LLMFoundationModelsError.modelUnavailable(reason: String(describing: reason))
+        @unknown default:
+            throw LLMFoundationModelsError.modelUnavailable(reason: "Unknown availability state.")
+        }
+    }
+#endif
 }

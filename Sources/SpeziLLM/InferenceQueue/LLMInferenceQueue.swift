@@ -15,7 +15,8 @@ package final class LLMInferenceQueue<Element>: Sendable {
     package typealias InferenceTask = @Sendable (InferenceResultStream.Continuation) async -> Void
     package typealias InferenceResultStream = AsyncThrowingStream<Element, any Error>
 
-    private typealias InferenceQueueElement = (InferenceTask, InferenceResultStream.Continuation)
+    /// A unit of work that is already bound to the continuation it yields into, so that jobs with different output types can share the queue.
+    private typealias InferenceQueueElement = @Sendable () async -> Void
 
     /// Errors that can occur during task queue operation.
     package enum QueueError: Error, Sendable {
@@ -108,7 +109,7 @@ package final class LLMInferenceQueue<Element>: Sendable {
 
         try await withThrowingDiscardingTaskGroup { group in
             // Start processing `InferenceTask`s as they come in
-            for await (job, continuation) in stream {
+            for await job in stream {
                 try await self.semaphore.waitCheckingCancellation()
                 
                 group.addTask(priority: self.taskPriority) {
@@ -118,7 +119,7 @@ package final class LLMInferenceQueue<Element>: Sendable {
                         }
                     }
 
-                    await job(continuation)
+                    await job()
 
                     if !self.semaphore.signal() {       // indicates if other tasks are waiting
                         self.platformStateLock.withWriteLock {
@@ -147,9 +148,26 @@ package final class LLMInferenceQueue<Element>: Sendable {
     ///
     /// After enqueuing, the queue processor will pick up this work and start yielding tokens to the respective `AsyncThrowingStream.
     package func submit(_ work: @escaping InferenceTask) throws -> InferenceResultStream {
-        let (stream, continuation) = InferenceResultStream.makeStream(bufferingPolicy: .unbounded)
-        // Package the work and continuation into a inference task tuple
-        let task: InferenceQueueElement = (work, continuation)
+        try self.submit(yielding: Element.self, work)
+    }
+
+    /// Enqueues a unit of work that yields a different type than the queue's `Element`.
+    ///
+    /// The work is subject to the same ordering and concurrency limit as all other work in the queue.
+    ///
+    /// - Parameters:
+    ///   - output: The type of the values yielded by the work.
+    ///   - work: An async-producing LLM inference closure that yields the individual values in an `AsyncThrowingStream`.
+    ///
+    /// - Returns: The `AsyncThrowingStream` yielding the generated values.
+    /// - Throws: The same errors as ``submit(_:)``.
+    package func submit<Output>(
+        yielding output: Output.Type,
+        _ work: @escaping @Sendable (AsyncThrowingStream<Output, any Error>.Continuation) async -> Void
+    ) throws -> AsyncThrowingStream<Output, any Error> {
+        let (stream, continuation) = AsyncThrowingStream<Output, any Error>.makeStream(bufferingPolicy: .unbounded)
+        // Bind the work to its continuation
+        let task: InferenceQueueElement = { await work(continuation) }
 
         // Either append to buffer in idle state or obtain continuation in processing state
         let queueContinuation: AsyncStream<InferenceQueueElement>.Continuation? = try self.stateLock.withWriteLock {

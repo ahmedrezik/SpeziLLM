@@ -219,6 +219,7 @@ let package = Package(
                 .target(name: "SpeziLLMOpenAI"),
                 .target(name: "SpeziLLMOpenAIRealtime"),
                 .target(name: "SpeziLLMAnthropic"),
+                .target(name: "SpeziLLMFoundationModels"),
                 .product(name: "OpenAPIURLSession", package: "swift-openapi-urlsession")
             ],
             resources: [

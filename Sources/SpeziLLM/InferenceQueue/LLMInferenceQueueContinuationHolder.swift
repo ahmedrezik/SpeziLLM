@@ -17,19 +17,20 @@ import SpeziFoundation
 package final class LLMInferenceQueueContinuationHolder: Sendable {
     private let lock: RWLock = .init()
     // protected by the lock above
-    nonisolated(unsafe) private var continuations: [UUID: AsyncThrowingStream<String, any Error>.Continuation] = [:]
+    // the continuations are stored as closures cancelling them, as their element types can differ
+    nonisolated(unsafe) private var continuations: [UUID: @Sendable () -> Void] = [:]
 
     package init() {}
 
     /// Temporarily retains a stream continuation while executing an asynchronous block.
     ///
     /// - Parameters:
-    ///   - continuation: The `AsyncThrowingStream<String, Error>.Continuation` to hold.
+    ///   - continuation: The `AsyncThrowingStream.Continuation` to hold.
     ///   - handle: An asynchronous closure during which the continuation remains stored.
     ///
     /// - Note: The continuation is added to the holder before `handle` runs and removed afterward. Removal does not cancel the continuation.
-    package func withContinuationHold(
-        continuation: AsyncThrowingStream<String, any Error>.Continuation,
+    package func withContinuationHold<Element>(
+        continuation: AsyncThrowingStream<Element, any Error>.Continuation,
         handle: () async -> Void
     ) async {
         // store the continuation so that we can cancel it later
@@ -44,10 +45,10 @@ package final class LLMInferenceQueueContinuationHolder: Sendable {
     /// Adds a new continuation to the holder.
     /// - Parameter continuation: The stream continuation to add.
     /// - Returns: The unique ID associated with this continuation.
-    package func add(_ continuation: AsyncThrowingStream<String, any Error>.Continuation) -> UUID {
+    package func add<Element>(_ continuation: AsyncThrowingStream<Element, any Error>.Continuation) -> UUID {
         self.lock.withWriteLock {
             let uuid = UUID()
-            self.continuations[uuid] = continuation
+            self.continuations[uuid] = { continuation.finish(throwing: CancellationError()) }
             return uuid
         }
     }
@@ -68,8 +69,8 @@ package final class LLMInferenceQueueContinuationHolder: Sendable {
     /// After this call, the holder is emptied.
     package func cancelAll() {
         self.lock.withWriteLock {
-            self.continuations.forEach { continuation in
-                continuation.value.finish(throwing: CancellationError())
+            self.continuations.values.forEach { cancel in
+                cancel()
             }
             self.continuations.removeAll()
         }
